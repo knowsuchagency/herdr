@@ -29,8 +29,25 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MIN_RENDER_INTERVAL: Duration = Duration::from_millis(16);
+/// Minimum interval between renders in the headless server loop.
+///
+/// The interactive TUI renders locally and uses [`MIN_RENDER_INTERVAL`] (60fps)
+/// for maximum smoothness. The headless server instead re-renders the whole UI,
+/// rebuilds a frame, and streams it to remote thin clients on every tick. A
+/// full-screen agent UI (Claude/Codex) repaints constantly, which defeats the
+/// retained dirty-patch fast path and forces a full render every frame. Capping
+/// the server at ~30fps roughly halves CPU during active agent output while
+/// remaining visually smooth over the wire.
+pub(crate) const HEADLESS_MIN_RENDER_INTERVAL: Duration = Duration::from_millis(33);
 pub(crate) const ANIMATION_INTERVAL: Duration = Duration::from_millis(16);
-pub(crate) const HEADLESS_ANIMATION_INTERVAL: Duration = Duration::from_millis(128);
+/// Spinner/animation cadence for the headless server.
+///
+/// Each tick forces a full UI re-render (the spinner lives in the chrome, not in
+/// a terminal pane, so the retained path cannot update it). While any agent is
+/// "working" this fires continuously, so it is the dominant always-on CPU cost
+/// for a multi-workspace session. 320ms keeps the spinner clearly animated
+/// without re-rendering the entire UI several times a second purely for chrome.
+pub(crate) const HEADLESS_ANIMATION_INTERVAL: Duration = Duration::from_millis(320);
 pub(crate) const HEADLESS_ANIMATION_TICK_STEP: u32 = 8;
 pub(crate) const SELECTION_AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(30);
 const RESIZE_POLL_INTERVAL: Duration = Duration::from_millis(100);
