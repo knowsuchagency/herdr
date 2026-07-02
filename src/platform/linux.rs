@@ -1,8 +1,11 @@
 use std::{
+    collections::HashMap,
     io::Write,
     os::fd::RawFd,
     path::PathBuf,
     process::{Command, Stdio},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use super::{
@@ -36,40 +39,106 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-/// Collect the foreground terminal job for a given child PID.
-pub fn foreground_job(child_pid: u32) -> Option<ForegroundJob> {
-    let tpgid = foreground_process_group_id(child_pid)?;
-    let mut processes = Vec::new();
+// `foreground_job()` and `session_processes()` are called once per pane on every
+// metadata refresh. Each previously walked all of `/proc` independently, so the
+// cost was O(panes * total_system_processes) — on a busy host (dozens of panes,
+// ~1000 processes) that pegs a core. Instead we build a single `/proc` snapshot,
+// indexed by process-group and session id, and share it across every pane in a
+// refresh tick. A short reuse window collapses a tick's worth of per-pane scans
+// into one walk; a miss (a process group not in the snapshot, e.g. a just-spawned
+// foreground job) forces at most one coalesced rebuild so detection stays prompt.
+const PROC_SNAPSHOT_TTL: Duration = Duration::from_millis(250);
+// Lower bound between forced rebuilds, so a tick where many panes miss the cache
+// triggers a single rebuild rather than one per pane.
+const PROC_SNAPSHOT_MIN_REBUILD: Duration = Duration::from_millis(20);
 
-    for entry in std::fs::read_dir("/proc").ok()? {
-        let entry = entry.ok()?;
+struct ProcEntry {
+    pid: u32,
+    comm: String,
+}
+
+struct ProcTable {
+    by_pgid: HashMap<u32, Vec<ProcEntry>>,
+    by_sid: HashMap<i32, Vec<u32>>,
+}
+
+static PROC_SNAPSHOT: Mutex<Option<(Instant, Arc<ProcTable>)>> = Mutex::new(None);
+
+fn build_proc_table() -> ProcTable {
+    let mut by_pgid: HashMap<u32, Vec<ProcEntry>> = HashMap::new();
+    let mut by_sid: HashMap<i32, Vec<u32>> = HashMap::new();
+    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
         let file_name = entry.file_name();
-        let pid_str = file_name.to_str()?;
+        let Some(pid_str) = file_name.to_str() else {
+            continue;
+        };
         if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
-
-        let pid: u32 = match pid_str.parse() {
-            Ok(pid) => pid,
-            Err(_) => continue,
-        };
-
-        let Some((pgrp, name)) = process_pgrp_and_comm(pid) else {
+        let Ok(pid) = pid_str.parse::<u32>() else {
             continue;
         };
-        if pgrp as u32 != tpgid {
+        let Some((pgrp, sid, comm)) = process_pgrp_sid_comm(pid) else {
             continue;
-        }
-
-        let argv = process_argv(pid);
-        processes.push(ForegroundProcess {
-            pid,
-            name,
-            argv0: None,
-            cmdline: argv.as_ref().map(|parts| parts.join(" ")),
-            argv,
-        });
+        };
+        by_pgid
+            .entry(pgrp as u32)
+            .or_default()
+            .push(ProcEntry { pid, comm });
+        by_sid.entry(sid).or_default().push(pid);
     }
+    ProcTable { by_pgid, by_sid }
+}
+
+/// Return the cached `/proc` snapshot, rebuilding it only if older than `max_age`.
+fn proc_table(max_age: Duration) -> Arc<ProcTable> {
+    let mut guard = PROC_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((built_at, table)) = guard.as_ref() {
+        if built_at.elapsed() < max_age {
+            return Arc::clone(table);
+        }
+    }
+    let table = Arc::new(build_proc_table());
+    *guard = Some((Instant::now(), Arc::clone(&table)));
+    table
+}
+
+/// Members of a process group, from the shared snapshot. On a miss (group not
+/// present — typically a freshly spawned foreground job) force one coalesced
+/// rebuild before giving up, so new groups are detected without a tick of lag.
+fn process_group_members(pgid: u32) -> Option<Vec<(u32, String)>> {
+    let collect = |table: &ProcTable| {
+        table.by_pgid.get(&pgid).map(|members| {
+            members
+                .iter()
+                .map(|e| (e.pid, e.comm.clone()))
+                .collect::<Vec<_>>()
+        })
+    };
+    if let Some(members) = collect(&proc_table(PROC_SNAPSHOT_TTL)) {
+        return Some(members);
+    }
+    collect(&proc_table(PROC_SNAPSHOT_MIN_REBUILD))
+}
+
+/// Collect the foreground terminal job for a given child PID.
+pub fn foreground_job(child_pid: u32) -> Option<ForegroundJob> {
+    let tpgid = foreground_process_group_id(child_pid)?;
+    let members = process_group_members(tpgid)?;
+
+    let processes: Vec<ForegroundProcess> = members
+        .into_iter()
+        .map(|(pid, name)| {
+            let argv = process_argv(pid);
+            ForegroundProcess {
+                pid,
+                name,
+                argv0: None,
+                cmdline: argv.as_ref().map(|parts| parts.join(" ")),
+                argv,
+            }
+        })
+        .collect();
 
     if processes.is_empty() {
         return None;
@@ -126,6 +195,20 @@ fn process_pgrp_and_comm(pid: u32) -> Option<(i32, String)> {
     Some((pgrp, comm))
 }
 
+/// Parse pgrp, session id, and comm from a single read of `/proc/<pid>/stat`,
+/// used to build the shared process-table snapshot in one pass.
+fn process_pgrp_sid_comm(pid: u32) -> Option<(i32, i32, String)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let close = stat.rfind(')')?;
+    let comm = stat.get(1 + stat.find('(')?..close)?.to_string();
+    let rest = stat.get(close + 2..)?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    // After (comm): state(0) ppid(1) pgrp(2) session(3) ...
+    let pgrp: i32 = fields.get(2)?.parse().ok()?;
+    let sid: i32 = fields.get(3)?.parse().ok()?;
+    Some((pgrp, sid, comm))
+}
+
 fn process_argv(pid: u32) -> Option<Vec<String>> {
     let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     if bytes.is_empty() {
@@ -173,24 +256,12 @@ pub fn session_processes(child_pid: u32) -> Vec<u32> {
         return Vec::new();
     };
 
-    let mut pids = Vec::new();
-    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
-        let file_name = entry.file_name();
-        let Some(pid_str) = file_name.to_str() else {
-            continue;
-        };
-        if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-
-        let Ok(pid) = pid_str.parse::<u32>() else {
-            continue;
-        };
-        if process_session_id(pid) == Some(session_id) {
-            pids.push(pid);
-        }
-    }
-    pids
+    // Shared snapshot (see PROC_SNAPSHOT). On a miss, force one coalesced rebuild
+    // so a just-created session is still found.
+    let from = |table: &ProcTable| table.by_sid.get(&session_id).cloned();
+    from(&proc_table(PROC_SNAPSHOT_TTL))
+        .or_else(|| from(&proc_table(PROC_SNAPSHOT_MIN_REBUILD)))
+        .unwrap_or_default()
 }
 
 pub fn signal_processes(pids: &[u32], signal: Signal) {
