@@ -4,8 +4,8 @@ use crossterm::terminal;
 
 use super::{
     background_update_check_enabled, repeat_key_identity, App, Mode, ANIMATION_INTERVAL,
-    AUTO_UPDATE_CHECK_INTERVAL, GIT_REMOTE_STATUS_REFRESH_INTERVAL, MIN_RENDER_INTERVAL,
-    RESIZE_POLL_INTERVAL, SELECTION_AUTOSCROLL_INTERVAL,
+    AUTO_UPDATE_CHECK_INTERVAL, GIT_REMOTE_STATUS_REFRESH_INTERVAL, HEADLESS_MIN_RENDER_INTERVAL,
+    MIN_RENDER_INTERVAL, RESIZE_POLL_INTERVAL, SELECTION_AUTOSCROLL_INTERVAL,
 };
 use crate::events::AppEvent;
 use crate::workspace::{GitStatusCacheEntry, Workspace, WorkspaceGitStatus};
@@ -439,8 +439,19 @@ impl App {
     }
 
     pub(crate) fn can_render_now(&self, now: Instant) -> bool {
+        self.can_render_now_with_interval(now, MIN_RENDER_INTERVAL)
+    }
+
+    /// Like [`can_render_now`], but with a caller-supplied minimum interval. The
+    /// headless server passes [`crate::app::HEADLESS_MIN_RENDER_INTERVAL`] to cap
+    /// its streamed-frame rate independently of the interactive TUI.
+    pub(crate) fn can_render_now_with_interval(
+        &self,
+        now: Instant,
+        min_render_interval: Duration,
+    ) -> bool {
         match self.last_render_at {
-            Some(last_render_at) => now.duration_since(last_render_at) >= MIN_RENDER_INTERVAL,
+            Some(last_render_at) => now.duration_since(last_render_at) >= min_render_interval,
             None => true,
         }
     }
@@ -522,7 +533,7 @@ impl App {
     }
 
     pub(crate) fn next_loop_deadline(&self, now: Instant, needs_render: bool) -> Option<Instant> {
-        self.next_loop_deadline_with_resize_poll(now, needs_render, true, true)
+        self.next_loop_deadline_with_resize_poll(now, needs_render, true, true, MIN_RENDER_INTERVAL)
     }
 
     pub(crate) fn next_headless_loop_deadline_with_git_refresh(
@@ -531,7 +542,13 @@ impl App {
         needs_render: bool,
         include_git_refresh: bool,
     ) -> Option<Instant> {
-        self.next_loop_deadline_with_resize_poll(now, needs_render, false, include_git_refresh)
+        self.next_loop_deadline_with_resize_poll(
+            now,
+            needs_render,
+            false,
+            include_git_refresh,
+            HEADLESS_MIN_RENDER_INTERVAL,
+        )
     }
 
     fn next_loop_deadline_with_resize_poll(
@@ -540,10 +557,11 @@ impl App {
         needs_render: bool,
         include_resize_poll: bool,
         include_git_refresh: bool,
+        min_render_interval: Duration,
     ) -> Option<Instant> {
         let render_deadline = if needs_render {
             self.last_render_at
-                .map(|last_render_at| last_render_at + MIN_RENDER_INTERVAL)
+                .map(|last_render_at| last_render_at + min_render_interval)
                 .filter(|deadline| *deadline > now)
         } else {
             None

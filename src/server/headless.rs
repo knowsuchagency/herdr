@@ -518,7 +518,11 @@ impl HeadlessServer {
             self.app.sync_headless_animation_timer(now);
 
             // 7. Render virtually and stream frames.
-            if needs_render && self.app.can_render_now(now) {
+            if needs_render
+                && self
+                    .app
+                    .can_render_now_with_interval(now, app::HEADLESS_MIN_RENDER_INTERVAL)
+            {
                 crate::render_prof::event("render.attempt");
                 let pty_dirty = self.app.render_dirty.swap(false, Ordering::AcqRel);
                 if pty_dirty {
