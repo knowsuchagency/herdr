@@ -30,6 +30,15 @@ pub(super) const APP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 const INITIAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_INITIAL_REQUEST_BYTES: usize = 1024 * 1024;
+/// How often a request parked on the app loop re-probes its client. A client
+/// that gave up (lasso abandons a call after 3s — see lasso src/backend.go
+/// herdrReadTimeout) is then noticed within a quarter second instead of never.
+pub(super) const APP_RESPONSE_PEER_POLL: Duration = Duration::from_millis(250);
+/// Ceiling on an ordinary request parked on the app loop. The slowest legitimate
+/// method is worktree.create (lasso allows it 120s), so this only expires when
+/// the app loop is genuinely stuck — a stuck loop must not strand the thread and
+/// its accepted socket, which is how the server used to stop answering entirely.
+const APP_RESPONSE_HARD_CAP: Duration = Duration::from_secs(300);
 
 pub struct ServerHandle {
     _thread: std::thread::JoinHandle<()>,
@@ -289,6 +298,7 @@ fn handle_connection_with_stop(
                 capabilities,
                 server_stop,
                 Some(response_write_rx),
+                Some(PeerWatch::new(&mut stream, running)),
             );
             let result = write_text_line_allow_disconnect(&mut stream, &response);
             let _ = response_write_tx.send(());
@@ -343,6 +353,7 @@ fn handle_request(
     capabilities: Option<ServerCapabilities>,
     server_stop: Option<&Arc<AtomicBool>>,
     response_write_complete: Option<std::sync::mpsc::Receiver<()>>,
+    peer: Option<PeerWatch<'_>>,
 ) -> String {
     if matches!(&request.method, Method::Ping(_)) {
         return serde_json::to_string(&SuccessResponse {
@@ -376,7 +387,7 @@ fn handle_request(
         );
     }
 
-    dispatch_to_app(request, api_tx, None, response_write_complete, None)
+    dispatch_to_app(request, api_tx, None, response_write_complete, None, peer)
 }
 
 fn api_method_name(method: &Method) -> &'static str {
@@ -788,7 +799,7 @@ pub(super) fn dispatch_to_app_with_timeout(
     api_tx: &ApiRequestSender,
     timeout: Option<Duration>,
 ) -> String {
-    dispatch_to_app(request, api_tx, timeout, None, None)
+    dispatch_to_app(request, api_tx, timeout, None, None, None)
 }
 
 pub(super) fn dispatch_stream_open(
@@ -797,7 +808,7 @@ pub(super) fn dispatch_stream_open(
     timeout: Duration,
     active: Arc<AtomicBool>,
 ) -> String {
-    dispatch_to_app(request, api_tx, Some(timeout), None, Some(active))
+    dispatch_to_app(request, api_tx, Some(timeout), None, Some(active), None)
 }
 
 pub(super) fn dispatch_stream_frame(
@@ -811,6 +822,7 @@ pub(super) fn dispatch_stream_frame(
         Some(crate::app::pane_graphics::DIRECT_OUTER_TIMEOUT),
         None,
         Some(active),
+        None,
     )
 }
 
@@ -820,6 +832,7 @@ fn dispatch_to_app(
     timeout: Option<Duration>,
     response_write_complete: Option<std::sync::mpsc::Receiver<()>>,
     stream_active: Option<Arc<AtomicBool>>,
+    peer: Option<PeerWatch<'_>>,
 ) -> String {
     let request_id = request.id.clone();
     let request_active = stream_active.clone();
@@ -854,9 +867,7 @@ fn dispatch_to_app(
                 "app response channel closed",
             ),
         }),
-        None => response_rx
-            .recv()
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::BrokenPipe, err)),
+        None => wait_for_app_response(&response_rx, peer),
     };
 
     match response {
@@ -870,6 +881,66 @@ fn dispatch_to_app(
                 "server_unavailable",
                 format!("request handling failed: {err}"),
             )
+        }
+    }
+}
+
+/// A borrow of the client connection, handed to a request parked on the app
+/// loop so the wait can end when the client goes away.
+pub(super) struct PeerWatch<'a> {
+    stream: &'a mut LocalStream,
+    running: &'a Arc<AtomicBool>,
+}
+
+impl<'a> PeerWatch<'a> {
+    pub(super) fn new(stream: &'a mut LocalStream, running: &'a Arc<AtomicBool>) -> Self {
+        Self { stream, running }
+    }
+
+    /// A probe that errors leaves the socket unusable, which is equally a reason
+    /// to stop waiting on this request's behalf.
+    fn should_stop(&mut self) -> bool {
+        should_stop_connection(self.stream, self.running).unwrap_or(true)
+    }
+}
+
+/// Waits for the app loop to answer an ordinary request. The response itself is
+/// not given a deadline the caller chose, but the wait is never unbounded: the
+/// client is probed every `APP_RESPONSE_PEER_POLL` and the whole wait is capped
+/// at `APP_RESPONSE_HARD_CAP`. An unbounded wait here parked one thread and one
+/// ESTABLISHED socket per abandoned call, and a client that retries on a timer
+/// leaks them faster than they are ever reclaimed.
+fn wait_for_app_response(
+    response_rx: &std::sync::mpsc::Receiver<String>,
+    mut peer: Option<PeerWatch<'_>>,
+) -> std::io::Result<String> {
+    let deadline = Instant::now() + APP_RESPONSE_HARD_CAP;
+    loop {
+        match response_rx.recv_timeout(APP_RESPONSE_PEER_POLL) {
+            Ok(response) => return Ok(response),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "app response channel closed",
+                ))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if peer.as_mut().is_some_and(PeerWatch::should_stop) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionAborted,
+                        "client disconnected while waiting for app response",
+                    ));
+                }
+                if Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "timed out waiting for app response after {} ms",
+                            APP_RESPONSE_HARD_CAP.as_millis()
+                        ),
+                    ));
+                }
+            }
         }
     }
 }
@@ -1084,6 +1155,7 @@ mod tests {
             }),
             None,
             None,
+            None,
         );
 
         let parsed: SuccessResponse = serde_json::from_str(&response).unwrap();
@@ -1104,6 +1176,7 @@ mod tests {
             None,
             Some(&stop),
             None,
+            None,
         );
 
         let response: serde_json::Value = serde_json::from_str(&response).unwrap();
@@ -1120,10 +1193,56 @@ mod tests {
             None,
             Some(&stop),
             None,
+            None,
         );
         let rejected: serde_json::Value = serde_json::from_str(&rejected).unwrap();
         assert_eq!(rejected["error"]["code"], "server_unavailable");
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn parked_request_gives_up_when_the_client_goes_away() {
+        let (client, mut server, path) = local_stream_pair("parked-request");
+        // Held so the wait cannot end via Disconnected: the app never answers,
+        // which is exactly the wedged-app-loop case.
+        let (_respond_to, response_rx) = std::sync::mpsc::channel::<String>();
+        let running = Arc::new(AtomicBool::new(true));
+
+        drop(client);
+
+        let started = Instant::now();
+        let err = wait_for_app_response(&response_rx, Some(PeerWatch::new(&mut server, &running)))
+            .expect_err("a request whose client is gone must not keep waiting for the app");
+
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionAborted);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "gave up too late: {:?}",
+            started.elapsed()
+        );
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn parked_request_keeps_waiting_while_the_client_is_connected() {
+        let (_client, mut server, path) = local_stream_pair("parked-request-live");
+        let (respond_to, response_rx) = std::sync::mpsc::channel::<String>();
+        let running = Arc::new(AtomicBool::new(true));
+
+        // Answers after several peer polls: a live client must not be mistaken
+        // for a departed one just because the app loop is slow.
+        std::thread::spawn(move || {
+            std::thread::sleep(APP_RESPONSE_PEER_POLL * 4);
+            let _ = respond_to.send("late".to_owned());
+        });
+
+        let response =
+            wait_for_app_response(&response_rx, Some(PeerWatch::new(&mut server, &running)))
+                .expect("a connected client's request must wait for the app");
+        assert_eq!(response, "late");
+
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -1135,8 +1254,9 @@ mod tests {
         };
 
         let request_for_thread = request.clone();
-        let thread =
-            std::thread::spawn(move || handle_request(request_for_thread, &tx, None, None, None));
+        let thread = std::thread::spawn(move || {
+            handle_request(request_for_thread, &tx, None, None, None, None)
+        });
 
         let msg = rx.blocking_recv().unwrap();
         assert_eq!(msg.request.id, "req_2");
